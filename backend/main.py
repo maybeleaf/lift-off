@@ -4,7 +4,7 @@ import json
 import os
 from typing import Any, Optional
 
-from fastapi import Body, Depends, FastAPI, HTTPException, Query
+from fastapi import Body, Depends, FastAPI, HTTPException, Path, Query
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend.auth import current_user
@@ -121,7 +121,7 @@ def list_trips(user: dict = Depends(current_user)) -> list[dict[str, Any]]:
 
 @app.put("/trips/{trip_id}")
 def save_trip(
-    trip_id: str,
+    trip_id: str = Path(min_length=1, max_length=100),
     trip: dict[str, Any] = Body(...),
     user: dict = Depends(current_user),
 ) -> dict[str, str]:
