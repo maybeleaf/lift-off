@@ -43,6 +43,7 @@ activities. Needs real lat/lon in the "location" field — confirm the API
 provides it before building this.
 """
 
+import math
 from typing import Any
 
 # ----------------------------------------------------------------------------
@@ -100,6 +101,8 @@ MAX_STOPS_STRICT = 1          # 2+ stops filtered out (except "cheapest")
 LAYOVER_OK_MIN = 120          # <= 2h: no penalty
 LAYOVER_MAX_MIN = 300         # > 5h: filtered out
 DEFAULT_TOP_N = 10
+MAX_WEIGHT_INPUT = 1e6        # bigger raw weights are capped so sums stay finite
+RELAXED_BUDGET_FACTOR = 1.2   # relaxed filters allow 20% over budget
 
 
 # ----------------------------------------------------------------------------
@@ -131,32 +134,51 @@ def normalize(values: list[float], higher_is_better: bool) -> list[float]:
     return scaled if higher_is_better else [1 - s for s in scaled]
 
 
+def as_number(value: Any) -> float | None:
+    """A finite number >= 0, or None (missing, text, negative, NaN, True/False)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value) or value < 0:
+        return None
+    return float(value)
+
+
 def rating_or_neutral(item: dict[str, Any]) -> float:
-    """Missing rating gets a neutral 3.0 instead of dropping the item."""
-    r = item.get("rating")
-    return 3.0 if r is None else float(r)
+    """Missing, zero or unreadable rating gets a neutral 3.0 instead of dropping the item."""
+    r = as_number(item.get("rating"))
+    return 3.0 if not r else r      # 0 means "no rating yet", not "terrible"
+
+
+def price_of(item: dict) -> float | None:
+    """The item's price in whichever field it uses, or None if it has none."""
+    for field in ("pricePerNight", "price", "priceLevel"):
+        number = as_number(item.get(field))
+        if number is not None:
+            return number
+    return None
 
 
 def finish(items: list[dict], scores: list[float], sort_by: str, top_n: int) -> list[dict]:
     """
-    Attach scores, sort, and cut to top_n.
+    Attach scores, sort, and cut to top_n (top_n < 1 gives an empty list).
     Returns COPIES of the items with a 'score' key added, so the shared
     contract shapes aren't modified.
+    Ties are broken by lower price, then name, so the order never depends on
+    the order the items arrived in.
     """
     scored = [{**item, "score": round(s, 4)} for item, s in zip(items, scores)]
+
+    def tie(x: dict) -> tuple:
+        price = price_of(x)
+        return (math.inf if price is None else price, str(x.get("name", "")))
+
     if sort_by == "price":
-        def price_key(x: dict) -> float:
-            # Explicit None checks so a free (0) item isn't treated as missing.
-            for field in ("pricePerNight", "price"):
-                if x.get(field) is not None:
-                    return float(x[field])
-            return 0.0
-        scored.sort(key=price_key)
+        scored.sort(key=lambda x: (tie(x), -x["score"]))      # missing prices last
     elif sort_by == "rating":
-        scored.sort(key=rating_or_neutral, reverse=True)
+        scored.sort(key=lambda x: (-rating_or_neutral(x), -x["score"], tie(x)))
     else:  # "score"
-        scored.sort(key=lambda x: x["score"], reverse=True)
-    return scored[:top_n]
+        scored.sort(key=lambda x: (-x["score"], tie(x)))
+    return scored[:max(top_n, 0)]
 
 
 # ----------------------------------------------------------------------------
@@ -189,11 +211,11 @@ def weight_to_number(value: Any) -> float | None:
                 return None              # unknown word -> fill from preset
     else:
         return None
-    if number != number or number in (float("inf"), float("-inf")):
+    if not math.isfinite(number):
         return None                      # NaN or infinity
     if number < 0:
         return None                      # rule 3: negatives are dropped
-    return number
+    return min(number, MAX_WEIGHT_INPUT)
 
 
 def closest_preset(known: dict[str, float], category: str) -> dict[str, float]:
@@ -303,39 +325,67 @@ def filter_stays(stays: list[dict], budget: float, nights: int, relaxed: bool = 
     """Keep stays with a known price whose total cost fits the stays budget."""
     out = []
     for s in stays:
-        price = s.get("pricePerNight")
+        price = as_number(s.get("pricePerNight"))
         if price is None:
             continue
         total = price * nights
-        limit = budget * 1.2 if relaxed else budget   # relaxed: allow 20% over
+        limit = budget * RELAXED_BUDGET_FACTOR if relaxed else budget
         if total <= limit:
             out.append(s)
     return out
+
+
+def layover_of(flight: dict) -> float:
+    """Layover minutes for a flight (0 when direct or unknown)."""
+    via = flight.get("via")
+    number = as_number(via.get("layoverMin")) if isinstance(via, dict) else None
+    return number or 0.0
+
+
+def stops_of(flight: dict) -> float:
+    """Number of stops. Unknown counts as 1 so it gets no direct-flight bonus."""
+    number = as_number(flight.get("stops"))
+    return 1.0 if number is None else number
 
 
 def filter_flights(flights: list[dict], budget: float, mode: str, relaxed: bool = False) -> list[dict]:
     """
     Strict: price <= budget, stops <= 1 (any stops in 'cheapest'),
             layover <= 5h.
-    Relaxed: drop the stops/layover rules, keep price only.
-    TODO: confirm field names for layover minutes in the Flight contract.
+    Relaxed: drop the stops/layover rules, allow price up to 20% over budget.
+    Flights without a usable price are always dropped.
     """
-    # TODO: implement
-    return [f for f in flights if f.get("price") is not None and f["price"] <= budget]
+    limit = budget * RELAXED_BUDGET_FACTOR if relaxed else budget
+    out = []
+    for f in flights:
+        price = as_number(f.get("price"))
+        if price is None or price > limit:
+            continue
+        if not relaxed and mode != "cheapest" and stops_of(f) > MAX_STOPS_STRICT:
+            continue
+        if not relaxed and layover_of(f) > LAYOVER_MAX_MIN:
+            continue
+        out.append(f)
+    return out
 
 
 def filter_activities(activities: list[dict], budget: float, relaxed: bool = False) -> list[dict]:
-    """Keep activities with price <= budget. Free activities (price 0) always pass."""
-    # TODO: implement
-    return activities
+    """Keep activities with price <= budget. Free (0) and unpriced activities always pass."""
+    limit = budget * RELAXED_BUDGET_FACTOR if relaxed else budget
+    out = []
+    for a in activities:
+        price = as_number(a.get("price"))
+        if price is None or price <= limit:
+            out.append(a)
+    return out
 
 
 def filter_restaurants(restaurants: list[dict], budget: float, relaxed: bool = False) -> list[dict]:
     """
-    Restaurants use priceLevel (1-4) not a dollar price.
-    TODO: decide how to map priceLevel to the restaurants budget.
+    Restaurants use priceLevel (1-4), not a dollar price, so the budget cannot
+    filter them: it only decides whether the category is skipped (budget <= 0).
+    Everything passes.
     """
-    # TODO: implement
     return restaurants
 
 
@@ -365,13 +415,28 @@ def score_stays(stays: list[dict], weights: dict[str, float], nightly_budget: fl
     ]
 
 
-def score_flights(flights: list[dict], weights: dict[str, float]) -> list[float]:
+def score_flights(flights: list[dict], weights: dict[str, float], budget: float = 0) -> list[float]:
     """
-    Factors: price (lower better), stops (0 is best, big bonus for direct),
-    duration (lower better). Layover 2-5h should taper the score down.
-    TODO: implement
+    Factors: price (vs the flight budget), stops (direct 1.0, one stop 0.5,
+    more 0), duration (shortest of the list 1.0). A layover over 2h takes
+    the stops score down, up to half of it at 5h.
     """
-    return [0.0] * len(flights)
+    price_scores = [budget_price_score(as_number(f.get("price")) or 0.0, budget) for f in flights]
+    durations = [as_number(f.get("durationMin")) for f in flights]
+    known = [d for d in durations if d is not None]
+    scaled = iter(normalize(known, higher_is_better=False))
+    duration_scores = [next(scaled) if d is not None else 0.5 for d in durations]
+
+    scores = []
+    for f, price_s, dur_s in zip(flights, price_scores, duration_scores):
+        stops = stops_of(f)
+        stops_s = 1.0 if stops == 0 else 0.5 if stops == 1 else 0.0
+        over = max(0.0, layover_of(f) - LAYOVER_OK_MIN) / (LAYOVER_MAX_MIN - LAYOVER_OK_MIN)
+        stops_s *= 1 - 0.5 * min(over, 1.0)
+        scores.append(weights.get("price", 0) * price_s
+                      + weights.get("stops", 0) * stops_s
+                      + weights.get("duration", 0) * dur_s)
+    return scores
 
 
 def interest_match(item: dict, interests: list[str]) -> float:
@@ -381,21 +446,40 @@ def interest_match(item: dict, interests: list[str]) -> float:
     TODO: implement. Later could be AI-based.
     """
 
-    if not interests:
+    wanted = [i.lower().strip() for i in interests if isinstance(i, str) and i.strip()]
+    if not wanted:
         return 0.0
     text = " ".join(str(item.get(f)) for f in ("name", "category", "cuisine", "description") if item.get(f)).lower()
-    hits = sum(1 for i in interests if i.lower().strip() in text)
-    return 1.0 if hits > 0 else 0.0
+    return 1.0 if any(i in text for i in wanted) else 0.0
 
-    
-def score_activities(activities: list[dict], weights: dict[str, float], interests: list[str]) -> list[float]:
-    """Factors: price, rating, interest match. TODO: implement"""
-    return [0.0] * len(activities)
+
+def score_activities(activities: list[dict], weights: dict[str, float], interests: list[str],
+                     budget: float = 0) -> list[float]:
+    """Factors: price (vs the activities budget; unpriced = 0.5), rating, interest match."""
+    price_scores = []
+    for a in activities:
+        price = as_number(a.get("price"))
+        price_scores.append(0.5 if price is None else budget_price_score(price, budget))
+    rating_scores = normalize([rating_or_neutral(a) for a in activities], higher_is_better=True)
+    return [
+        weights.get("price", 0) * p + weights.get("rating", 0) * r
+        + weights.get("interest", 0) * interest_match(a, interests)
+        for a, p, r in zip(activities, price_scores, rating_scores)
+    ]
 
 
 def score_restaurants(restaurants: list[dict], weights: dict[str, float], interests: list[str]) -> list[float]:
-    """Same idea as activities. priceLevel instead of price. TODO: implement"""
-    return [0.0] * len(restaurants)
+    """Like activities, but price comes from priceLevel: 1 -> 1.0, 4 -> 0.0, unknown -> 0.5."""
+    price_scores = []
+    for r in restaurants:
+        level = as_number(r.get("priceLevel"))
+        price_scores.append(0.5 if level is None else min(1.0, max(0.0, (4 - level) / 3)))
+    rating_scores = normalize([rating_or_neutral(r) for r in restaurants], higher_is_better=True)
+    return [
+        weights.get("price", 0) * p + weights.get("rating", 0) * q
+        + weights.get("interest", 0) * interest_match(r, interests)
+        for r, p, q in zip(restaurants, price_scores, rating_scores)
+    ]
 
 
 # ----------------------------------------------------------------------------
@@ -444,28 +528,79 @@ def rank_stays(
     return finish(kept, scores, sort_by, top_n), warning
 
 
-def rank_flights(flights, budget, mode="balanced", sort_by="score", top_n=DEFAULT_TOP_N):
-    """TODO: same pattern as rank_stays using filter_flights / score_flights."""
+def category_weights(category: str, mode: str, weights: dict[str, float] | None) -> dict[str, float]:
+    """Preset for the mode, or the given weights run through the safety net."""
+    if weights is None:
+        return get_weights(mode, category)
+    return clean_category(weights, category)
+
+
+def rank_flights(
+    flights: list[dict],
+    budget: float,
+    mode: str = "balanced",
+    sort_by: str = "score",
+    top_n: int = DEFAULT_TOP_N,
+    weights: dict[str, float] | None = None,
+) -> tuple[list[dict], str | None]:
+    """budget is the FLIGHTS budget. Same contract as rank_stays."""
     if budget <= 0:
         return [], None
-    # TODO: implement
-    return [], None
+    if not flights:
+        return [], "No flights found."
+    warning = None
+    kept = filter_flights(flights, budget, mode)
+    if not kept:
+        kept = filter_flights(flights, budget, mode, relaxed=True)
+        warning = "No flights fit your budget exactly; showing closest options."
+    if not kept:
+        return [], "No flights found for this budget."
+    scores = score_flights(kept, category_weights("flights", mode, weights), budget)
+    return finish(kept, scores, sort_by, top_n), warning
 
 
-def rank_activities(activities, budget, interests, mode="balanced", sort_by="score", top_n=DEFAULT_TOP_N):
-    """TODO: same pattern. interests comes from TripRequest.interests."""
+def rank_activities(
+    activities: list[dict],
+    budget: float,
+    interests: list[str],
+    mode: str = "balanced",
+    sort_by: str = "score",
+    top_n: int = DEFAULT_TOP_N,
+    weights: dict[str, float] | None = None,
+) -> tuple[list[dict], str | None]:
+    """budget is the ACTIVITIES budget. interests comes from TripRequest.interests."""
     if budget <= 0:
         return [], None
-    # TODO: implement
-    return [], None
+    if not activities:
+        return [], "No activities found."
+    warning = None
+    kept = filter_activities(activities, budget)
+    if not kept:
+        kept = filter_activities(activities, budget, relaxed=True)
+        warning = "No activities fit your budget exactly; showing closest options."
+    if not kept:
+        return [], "No activities found for this budget."
+    scores = score_activities(kept, category_weights("activities", mode, weights), interests, budget)
+    return finish(kept, scores, sort_by, top_n), warning
 
 
-def rank_restaurants(restaurants, budget, interests, mode="balanced", sort_by="score", top_n=DEFAULT_TOP_N):
-    """TODO: same pattern."""
+def rank_restaurants(
+    restaurants: list[dict],
+    budget: float,
+    interests: list[str],
+    mode: str = "balanced",
+    sort_by: str = "score",
+    top_n: int = DEFAULT_TOP_N,
+    weights: dict[str, float] | None = None,
+) -> tuple[list[dict], str | None]:
+    """budget > 0 means "include restaurants"; priceLevel (not dollars) does the pricing."""
     if budget <= 0:
         return [], None
-    # TODO: implement
-    return [], None
+    if not restaurants:
+        return [], "No restaurants found."
+    kept = filter_restaurants(restaurants, budget)
+    scores = score_restaurants(kept, category_weights("restaurants", mode, weights), interests)
+    return finish(kept, scores, sort_by, top_n), None
 
 
 # ----------------------------------------------------------------------------
