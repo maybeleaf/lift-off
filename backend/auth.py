@@ -4,7 +4,7 @@ import os
 import secrets
 
 from fastapi import APIRouter, Header, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from backend.db import get_connection
 
@@ -12,8 +12,8 @@ router = APIRouter()
 
 
 class Credentials(BaseModel):
-    email: str = Field(max_length=254)
-    password: str = Field(max_length=200)   # scrypt on huge input is a cheap way to burn CPU
+    email: str
+    password: str
 
 
 def hash_password(password: str, salt: bytes | None = None) -> str:

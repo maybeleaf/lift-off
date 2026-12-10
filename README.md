@@ -40,36 +40,22 @@ npm run dev
 
 The website still works if the backend isn't running. You just get typical weather instead of real weather.
 
-Backend tests (no keys and no internet needed), from the main project folder:
-
-```
-python -m pytest backend -q
-```
-
 ## For the backend / API team
 
-The backend runs with no keys at all. Keys only switch on the real services.
+The website uses two backend links:
 
 | Link | What it gives back |
 |---|---|
-| `GET /health` | `{"status": "ok"}` so the site knows the backend is on |
-| `GET /weather?location=...&start_date=...&end_date=...` | Real weather for those dates (dates look like `2026-04-11`) |
-| `GET /flights`, `GET /stays` | Options from the chosen travel provider. The header `X-Data-Source` says `sample` or `duffel`. The sample provider returns empty lists |
-| `POST /stays/rank`, `/flights/rank`, `/activities/rank`, `/restaurants/rank` | The best options first, each with a `score`. Also returns `weights`, `weights_source` (`custom`, `ai` or `preset`) and a `warning` |
-| `GET /data-source` | Which travel provider and weights source are active right now |
-| `/signup`, `/login`, `/me`, `/logout`, `/trips` | Accounts and saved trips |
+| `/health` | `{"status": "ok"}` so the site knows the backend is on |
+| `/weather?location=...&start_date=...&end_date=...` | Real weather for those dates (dates look like `2026-04-11`) |
 
 Good to know:
 
-- Real weather needs a Geoapify key. Copy `backend/.env.example` to `.env` and fill in what you have. Every variable in that file has a one-line comment.
+- Real weather needs a Geoapify key. Make a `.env` file containing `GEOAPIFY_API_KEY=your_key_here`.
 - In deployment, set `CORS_ORIGINS` to a comma-separated list of allowed site origins, such as `https://your-site.example`.
 - The website reads these weather fields: `temperature_2m_max`, `temperature_2m_min`, `precipitation_sum`, `sunshine_duration`. **Tell the frontend team before renaming them.**
-- **Travel data provider** (`backend/services/providers.py`): set `TRAVEL_PROVIDER=duffel` and `DUFFEL_API_KEY` to use [Duffel](https://duffel.com/docs) for flights and stays. Flights need 3-letter airport codes. Stays find the place with Geoapify, so they also need `GEOAPIFY_API_KEY`. Prices come back in the provider's currency (the `currency` field); nothing is converted. Without both variables, the sample provider is used.
-- **AI ranking weights** (`backend/services/ai_weights.py`): send `request_text` (and optionally `trip`) to a rank route and a Claude model suggests the weights. They are blended with the preset and cleaned, so a bad answer cannot break ranking. It needs `ANTHROPIC_API_KEY`; the model defaults to `claude-haiku-5-5` and can be changed with `CLAUDE_MODEL`. With no key, or on any error or timeout, the preset weights are used and `weights_source` says `preset`. Only the trip text and the trip's destination, days, travelers and budget are sent to the model.
-- **What has and has not been tested:** the ranking, routes, login and database are tested for real. The Duffel provider and the Claude call are tested against **mocked responses only**. They have **not been run against the live services**, so field names and behaviour on the real services are unconfirmed until someone runs them with real keys.
-- On the website itself, flights, stays, places and prices are still sample data from `frontend/src/data/` and `frontend/src/engine/`, and it does not call the ranking or travel-data routes yet (it does use the weather, account and trip routes).
-- Tests run on every push and pull request (`.github/workflows/backend-tests.yml`).
+- All the fake data (flights, stays, places, prices) lives in `frontend/src/data/` and `frontend/src/engine/`. Those are the places to plug in real APIs later.
 
 ## Built with
 
-React + Vite (website) · FastAPI + Python (backend) · Geoapify + Open-Meteo (weather) · optional: Duffel (flights, stays) and the Claude API (ranking weights), both off unless you add keys
+React + Vite (website) · FastAPI + Python (backend) · Geoapify + Open-Meteo (weather)
